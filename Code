@@ -1,0 +1,387 @@
+
+#include <Wire.h>
+#include <Adafruit_INA219.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <DHT.h>
+#include <math.h>
+
+// ------------ PIN CONFIGURATION ------------
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+#define DHT_PIN 4
+#define DHT_TYPE DHT11
+
+#define BUZZER_PIN 25
+
+#define MPU_ADDRESS 0x68
+
+// ------------ OBJECTS ------------
+
+Adafruit_INA219 ina219;
+
+Adafruit_SSD1306 display(
+  128, 64, &Wire, -1
+);
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// ------------ SENSOR STATUS ------------
+
+bool mpuOK = false;
+bool inaOK = false;
+bool dhtOK = false;
+bool oledOK = false;
+
+// ------------ SENSOR VALUES ------------
+
+float vibration = 0;
+float voltage = 0;
+float current_mA = 0;
+float power_mW = 0;
+float temperature = 0;
+float humidity = 0;
+
+// ------------ RISK LEVEL ------------
+// 0 = NORMAL
+// 1 = WARNING
+// 2 = CRITICAL
+
+int riskLevel = 2;
+
+String alertReason = "INITIALIZING";
+
+// ------------ DEMO THRESHOLDS ------------
+// These are starting demo values, not
+// validated motor fault limits.
+
+const float VIB_WARNING = 0.20;
+const float VIB_CRITICAL = 0.40;
+
+const float CURRENT_WARNING = 500.0;
+const float CURRENT_CRITICAL = 800.0;
+
+const float TEMP_WARNING = 40.0;
+const float TEMP_CRITICAL = 50.0;
+
+// ------------ MPU6500 ------------
+
+bool readMPU() {
+
+  Wire.beginTransmission(MPU_ADDRESS);
+  Wire.write(0x3B);
+
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+
+  if (Wire.requestFrom(MPU_ADDRESS, 6) != 6) {
+    return false;
+  }
+
+  int16_t rawX = Wire.read() << 8 | Wire.read();
+  int16_t rawY = Wire.read() << 8 | Wire.read();
+  int16_t rawZ = Wire.read() << 8 | Wire.read();
+
+  float ax = rawX / 16384.0;
+  float ay = rawY / 16384.0;
+  float az = rawZ / 16384.0;
+
+  float magnitude = sqrt(
+    ax * ax + ay * ay + az * az
+  );
+
+  vibration = fabs(magnitude - 1.0);
+
+  return true;
+}
+
+// ------------ INA219 ------------
+
+bool readINA219() {
+
+  voltage = ina219.getBusVoltage_V();
+  current_mA = ina219.getCurrent_mA();
+  power_mW = ina219.getPower_mW();
+
+  if (!isfinite(voltage) ||
+      !isfinite(current_mA) ||
+      !isfinite(power_mW)) {
+    return false;
+  }
+
+  return true;
+}
+
+// ------------ DHT11 ------------
+
+bool readDHT() {
+
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+
+  if (isnan(t) || isnan(h)) {
+    return false;
+  }
+
+  temperature = t;
+  humidity = h;
+
+  return true;
+}
+
+// ------------ RISK ANALYSIS ------------
+
+void calculateRisk() {
+
+  riskLevel = 0;
+  alertReason = "NORMAL OPERATION";
+
+  // Missing sensor = critical monitoring failure
+  if (!mpuOK || !inaOK || !dhtOK) {
+
+    riskLevel = 2;
+
+    if (!mpuOK)
+      alertReason = "MPU SENSOR ERROR";
+
+    else if (!inaOK)
+      alertReason = "INA219 SENSOR ERROR";
+
+    else
+      alertReason = "DHT11 SENSOR ERROR";
+
+    return;
+  }
+
+  if (vibration >= VIB_CRITICAL) {
+    riskLevel = 2;
+    alertReason = "HIGH VIBRATION";
+  }
+
+  else if (current_mA >= CURRENT_CRITICAL) {
+    riskLevel = 2;
+    alertReason = "HIGH CURRENT";
+  }
+
+  else if (temperature >= TEMP_CRITICAL) {
+    riskLevel = 2;
+    alertReason = "HIGH TEMPERATURE";
+  }
+
+  else if (vibration >= VIB_WARNING) {
+    riskLevel = 1;
+    alertReason = "VIBRATION WARNING";
+  }
+
+  else if (current_mA >= CURRENT_WARNING) {
+    riskLevel = 1;
+    alertReason = "CURRENT WARNING";
+  }
+
+  else if (temperature >= TEMP_WARNING) {
+    riskLevel = 1;
+    alertReason = "TEMPERATURE WARNING";
+  }
+}
+
+// ------------ BUZZER ------------
+
+void controlBuzzer() {
+
+  if (riskLevel == 0) {
+    noTone(BUZZER_PIN);
+  }
+
+  else if (riskLevel == 1) {
+    tone(BUZZER_PIN, 1500);
+  }
+
+  else {
+    tone(BUZZER_PIN, 2500);
+  }
+}
+
+// ------------ OLED DISPLAY ------------
+
+void updateOLED() {
+
+  if (!oledOK) return;
+
+  display.clearDisplay();
+
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setCursor(0, 0);
+  display.println("MECHSENSE SYSTEM");
+
+  display.println("----------------");
+
+  display.print("Vibration: ");
+  display.println(vibration, 3);
+
+  display.print("Voltage: ");
+  display.print(inaOK ? String(voltage, 2) : "ERROR");
+  display.println(" V");
+
+  display.print("Current: ");
+  display.print(inaOK ? String(current_mA, 1) : "ERROR");
+  display.println(" mA");
+
+  display.print("Temp: ");
+  display.print(dhtOK ? String(temperature, 1) : "ERROR");
+  display.println(" C");
+
+  display.print("Humidity: ");
+  display.print(dhtOK ? String(humidity, 1) : "ERROR");
+  display.println(" %");
+
+  display.println("----------------");
+
+  display.print("STATUS: ");
+
+  if (riskLevel == 0)
+    display.println("NORMAL");
+
+  else if (riskLevel == 1)
+    display.println("WARNING");
+
+  else
+    display.println("CRITICAL");
+
+  display.display();
+}
+
+// ------------ SERIAL OUTPUT ------------
+
+void printSerial() {
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("       MECHSENSE SYSTEM");
+  Serial.println("================================");
+
+  Serial.println("[LIVE SENSOR DATA]");
+
+  Serial.print("VIBRATION: ");
+  if (mpuOK) Serial.println(vibration, 3);
+  else Serial.println("SENSOR ERROR");
+
+  Serial.print("VOLTAGE: ");
+  if (inaOK) Serial.print(voltage, 2);
+  else Serial.print("SENSOR ERROR");
+  Serial.println(" V");
+
+  Serial.print("CURRENT: ");
+  if (inaOK) Serial.print(current_mA, 2);
+  else Serial.print("SENSOR ERROR");
+  Serial.println(" mA");
+
+  Serial.print("POWER: ");
+  if (inaOK) Serial.print(power_mW, 2);
+  else Serial.print("SENSOR ERROR");
+  Serial.println(" mW");
+
+  Serial.print("TEMPERATURE: ");
+  if (dhtOK) Serial.print(temperature, 1);
+  else Serial.print("SENSOR ERROR");
+  Serial.println(" C");
+
+  Serial.print("HUMIDITY: ");
+  if (dhtOK) Serial.print(humidity, 1);
+  else Serial.print("SENSOR ERROR");
+  Serial.println(" %");
+
+  Serial.println("--------------------------------");
+
+  Serial.print("STATUS: ");
+
+  if (riskLevel == 0)
+    Serial.println("NORMAL");
+
+  else if (riskLevel == 1)
+    Serial.println("WARNING");
+
+  else
+    Serial.println("CRITICAL");
+
+  Serial.print("ALERT: ");
+  Serial.println(alertReason);
+
+  Serial.println("MOTOR: MONITORING ONLY");
+  Serial.println("MOTOR SHUTDOWN: NOT AVAILABLE");
+
+  Serial.println("================================");
+}
+
+// ------------ SETUP ------------
+
+void setup() {
+
+  Serial.begin(115200);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  pinMode(BUZZER_PIN, OUTPUT);
+  noTone(BUZZER_PIN);
+
+  dht.begin();
+
+  delay(1000);
+
+  // MPU detection
+  Wire.beginTransmission(MPU_ADDRESS);
+  mpuOK = (Wire.endTransmission() == 0);
+
+  // INA219 detection
+  inaOK = ina219.begin();
+
+  // OLED detection
+  oledOK = display.begin(
+    SSD1306_SWITCHCAPVCC, 0x3C
+  );
+
+  if (oledOK) {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(0, 10);
+    display.println("MECHSENSE SYSTEM");
+    display.println("INITIALIZING...");
+    display.display();
+  }
+
+  Serial.println();
+  Serial.println("MECHSENSE SYSTEM STARTED");
+
+  Serial.print("MPU6500: ");
+  Serial.println(mpuOK ? "DETECTED" : "NOT DETECTED");
+
+  Serial.print("INA219: ");
+  Serial.println(inaOK ? "DETECTED" : "NOT DETECTED");
+
+  Serial.print("OLED: ");
+  Serial.println(oledOK ? "DETECTED" : "NOT DETECTED");
+}
+
+// ------------ MAIN LOOP ------------
+
+void loop() {
+
+  mpuOK = readMPU();
+  inaOK = inaOK && readINA219();
+  dhtOK = readDHT();
+
+  calculateRisk();
+
+  controlBuzzer();
+
+  updateOLED();
+
+  printSerial();
+
+  delay(1000);
+}
