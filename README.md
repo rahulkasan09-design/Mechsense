@@ -163,7 +163,7 @@ Contributors
 
 Developed collaboratively as part of a 24-hour hackathon.
 
-- Rahulkaasan 
+- rahulkasan09-design
 - sheeba-sadique 
 - Nivashini-777
 
